@@ -2,7 +2,14 @@ use deadpool_postgres::Pool;
 use handlebars::{self, Handlebars};
 use itertools::Itertools;
 use shared::jrpc;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::hash_map::DefaultHasher,
+    collections::HashMap,
+    fmt,
+    hash::{Hash, Hasher},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
+};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use url::Url;
@@ -52,6 +59,16 @@ pub struct RemoteConfig {
     pub batch_size: u16,
     pub concurrency: u16,
     pub poll_interval_ms: u32,
+    /// Flashblocks preconfirmation overlay: a WebSocket RPC with the
+    /// flashblocks `pendingLogs` subscription (e.g. Alchemy Base). Setting
+    /// this enables the overlay; pushed logs feed the handler's `on_pending`
+    /// at flashblock cadence. None disables the overlay entirely.
+    pub pending_ws_url: Option<Url>,
+    /// Optional address filter for the overlay (e.g. one MUD world).
+    pub pending_address: Option<FixedBytes<20>>,
+    /// HTTP RPC for the overlay's seed/reconcile fetches (must resolve the
+    /// "pending" tag against preconfirmed state); defaults to `url`.
+    pub pending_url: Option<Url>,
 }
 
 impl fmt::Display for RemoteConfig {
@@ -86,6 +103,10 @@ impl RemoteConfig {
                 batch_size: row.get::<&str, U16>("batch_size").to(),
                 concurrency: row.get::<&str, U16>("concurrency").to(),
                 poll_interval_ms: row.get::<&str, i32>("poll_interval_ms") as u32,
+                // pending overlay is opt-in via code config, not the config table
+                pending_ws_url: None,
+                pending_address: None,
+                pending_url: None,
             })
             .collect_vec())
     }
@@ -149,18 +170,32 @@ pub async fn run(config: api::Config) {
     }
 }
 
+/// Watermark/head shared between the sealed sync loop (writer) and the pending
+/// overlay (reader): the overlay stream only runs when canonical is tailing
+/// (near the sealed head), and anchors its log range at the watermark.
+struct SyncState {
+    /// Last block committed to canonical tables (0 = not yet synced).
+    watermark: AtomicU64,
+    /// Latest sealed block seen on the chain (0 = unknown).
+    head: AtomicU64,
+}
+
 pub struct Downloader {
     pub chain: api::Chain,
     pub batch_size: u16,
     pub concurrency: u16,
     pub start_block: Option<i64>,
     pub poll_interval_ms: u32,
+    pub pending_ws_url: Option<Url>,
+    pub pending_address: Option<FixedBytes<20>>,
 
     be_pool: Pool,
     jrpc_client: Arc<jrpc::Client>,
+    pending_client: Arc<jrpc::Client>,
     broadcaster: Arc<broadcast::Channel>,
     partition_max_block: Option<u64>,
     handler: Option<Arc<dyn BlockHandler>>,
+    sync_state: Arc<SyncState>,
 }
 
 impl Downloader {
@@ -170,17 +205,28 @@ impl Downloader {
         broadcaster: Arc<broadcast::Channel>,
     ) -> Downloader {
         let jrpc_client = Arc::new(jrpc::Client::new(config.url.as_ref()));
+        let pending_client = match &config.pending_url {
+            Some(url) => Arc::new(jrpc::Client::new(url.as_ref())),
+            None => jrpc_client.clone(),
+        };
         Downloader {
             chain: config.chain.into(),
             batch_size: config.batch_size,
             concurrency: config.concurrency,
             start_block: config.start_block,
             poll_interval_ms: config.poll_interval_ms,
+            pending_ws_url: config.pending_ws_url,
+            pending_address: config.pending_address,
             be_pool,
             jrpc_client,
+            pending_client,
             broadcaster,
             partition_max_block: None,
             handler: None,
+            sync_state: Arc::new(SyncState {
+                watermark: AtomicU64::new(0),
+                head: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -232,6 +278,20 @@ impl Downloader {
         if let Err(e) = self.init_blocks().await {
             tracing::error!("init {:?}", e);
             return;
+        }
+        // Flashblocks preconfirmation overlay: a sibling poll that feeds the
+        // handler's on_pending. Soft path — errors are logged, never fatal.
+        if let (Some(ws_url), Some(handler)) = (self.pending_ws_url.clone(), self.handler.clone())
+        {
+            tokio::spawn(pending_ws(
+                ws_url,
+                self.pending_client.clone(),
+                self.be_pool.clone(),
+                handler,
+                self.sync_state.clone(),
+                self.chain.0,
+                self.pending_address,
+            ));
         }
         let mut batch_size = self.batch_size;
         loop {
@@ -312,6 +372,11 @@ impl Downloader {
             "num": latest.number.to::<u64>(),
         }));
         let (local_num, local_hash) = self.local_latest().await?;
+        // keep the pending overlay's watermark/head guard current
+        self.sync_state
+            .head
+            .store(latest.number.to(), Ordering::Relaxed);
+        self.sync_state.watermark.store(local_num, Ordering::Relaxed);
         if local_num >= latest.number.to() {
             return Err(Error::Wait);
         }
@@ -373,6 +438,224 @@ impl Downloader {
             row.try_get::<&str, i64>("num")? as u64,
             row.try_get("hash")?,
         ))
+    }
+}
+
+/// Only run the pending overlay when canonical is within this many blocks of
+/// the sealed head (i.e. tailing, not backfilling).
+const PENDING_MAX_LAG: u64 = 5;
+
+/// Cadence of the overlay's full-truth getLogs refetch (also the first seed
+/// after each connect). One cheap request every couple of seconds; the push
+/// stream carries everything in between.
+const PENDING_RECONCILE_MS: u64 = 2_000;
+
+/// True while the sealed loop is tailing near the chain head — the only
+/// regime where a pending overlay makes sense (during backfill it would
+/// splice far-future logs onto ancient state).
+fn pending_tailing(state: &SyncState) -> bool {
+    let head = state.head.load(Ordering::Relaxed);
+    let watermark = state.watermark.load(Ordering::Relaxed);
+    watermark != 0 && head != 0 && head.saturating_sub(watermark) <= PENDING_MAX_LAG
+}
+
+/// Hash of one overlay input set anchored at the sealed watermark, for
+/// skip-identical gating between ticks/events.
+fn overlay_hash(watermark: u64, logs: &[jrpc::Log]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    watermark.hash(&mut hasher);
+    for log in logs {
+        (log.block_number, log.log_idx, log.tx_hash, &log.topics, &log.data).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Commit one overlay input set to the handler's `on_pending` in its own
+/// transaction. Re-reads the true watermark INSIDE the transaction and drops
+/// logs canonical already owns: between the fetch and here the sealed loop
+/// may have committed more blocks, and re-applying their logs on a base that
+/// already includes them would double-apply splices.
+async fn apply_pending_overlay(
+    pool: &Pool,
+    handler: &Arc<dyn BlockHandler>,
+    chain: u64,
+    head: u64,
+    logs: &[jrpc::Log],
+) -> Result<()> {
+    let mut pg = pool.get().await.wrap_err("pg pool")?;
+    let pgtx = pg.transaction().await?;
+    let tx_watermark: i64 = pgtx
+        .query_one(
+            "select coalesce(max(num), 0)::int8 from blocks where chain = $1",
+            &[&api::Chain(chain)],
+        )
+        .await?
+        .get(0);
+    let fresh: Vec<jrpc::Log> = logs
+        .iter()
+        .filter(|l| l.block_number.to::<u64>() > tx_watermark as u64)
+        .cloned()
+        .collect();
+    let pending_block = fresh
+        .iter()
+        .map(|l| l.block_number.to::<u64>())
+        .max()
+        .unwrap_or(head + 1);
+    handler.on_pending(&pgtx, chain, pending_block, &fresh).await?;
+    pgtx.commit().await.wrap_err("committing pending overlay")
+}
+
+/// The log payload of an `eth_subscription` notification; None for anything
+/// else on the socket (the subscribe ack, keep-alives).
+fn subscription_log(text: &str) -> Option<jrpc::Log> {
+    #[derive(serde::Deserialize)]
+    struct Notification {
+        params: Params,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params {
+        result: jrpc::Log,
+    }
+    serde_json::from_str::<Notification>(text)
+        .ok()
+        .map(|notification| notification.params.result)
+}
+
+/// Flashblocks preconfirmation stream: `eth_subscribe("pendingLogs")` pushes
+/// logs at flashblock cadence (~200ms). The subscription has no replay, so
+/// each (re)connect seeds the overlay with one pending getLogs fetch, and the
+/// same fetch re-runs at PENDING_RECONCILE_MS as a reconcile pass to heal
+/// drift (dropped flashblocks, missed messages). The handler always receives
+/// the full `[watermark+1 .. pending]` set, hash-gated, in its own
+/// transaction. Soft path: errors log, back off, reconnect.
+async fn pending_ws(
+    ws_url: Url,
+    client: Arc<jrpc::Client>,
+    pool: Pool,
+    handler: Arc<dyn BlockHandler>,
+    state: Arc<SyncState>,
+    chain: u64,
+    address: Option<FixedBytes<20>>,
+) {
+    tracing::info!(chain, ?address, "pending (flashblocks) stream started");
+    loop {
+        if let Err(err) =
+            pending_ws_session(&ws_url, &client, &pool, &handler, &state, chain, address).await
+        {
+            tracing::warn!(chain, "pending stream: {err}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+/// One connect-subscribe-consume session; returns Err when the socket needs
+/// reestablishing.
+async fn pending_ws_session(
+    ws_url: &Url,
+    client: &Arc<jrpc::Client>,
+    pool: &Pool,
+    handler: &Arc<dyn BlockHandler>,
+    state: &Arc<SyncState>,
+    chain: u64,
+    address: Option<FixedBytes<20>>,
+) -> Result<()> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(ws_url.as_str())
+        .await
+        .wrap_err("connecting pending stream")?;
+    let mut filter = serde_json::json!({});
+    if let Some(address) = address {
+        filter["address"] = serde_json::json!(format!("{address}"));
+    }
+    let subscribe = serde_json::json!({
+        "id": 1,
+        "jsonrpc": "2.0",
+        "method": "eth_subscribe",
+        "params": ["pendingLogs", filter],
+    });
+    socket
+        .send(Message::Text(subscribe.to_string()))
+        .await
+        .wrap_err("subscribing to pendingLogs")?;
+
+    // (block, log index) → log: the accumulated overlay input. Removed logs
+    // (flashblock reorgs) delete their entry; blocks the sealed loop owns are
+    // pruned before each apply. The reconcile fetch REPLACES the whole map —
+    // pushed logs only ever fill the gap between fetches.
+    let mut overlay: std::collections::BTreeMap<(u64, u64), jrpc::Log> =
+        std::collections::BTreeMap::new();
+    let mut seeded = false;
+    let mut last_hash: Option<u64> = None;
+    let mut reconcile =
+        tokio::time::interval(std::time::Duration::from_millis(PENDING_RECONCILE_MS));
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = reconcile.tick() => {
+                if !pending_tailing(state) {
+                    continue;
+                }
+                let watermark = state.watermark.load(Ordering::Relaxed);
+                match client.pending_logs(watermark + 1, address).await {
+                    Ok(logs) => {
+                        overlay = logs
+                            .into_iter()
+                            .filter(|l| !l.removed)
+                            .map(|l| ((l.block_number.to::<u64>(), l.log_idx.to::<u64>()), l))
+                            .collect();
+                        seeded = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(chain, "pending stream reconcile: {err}");
+                        continue;
+                    }
+                }
+            }
+            message = socket.next() => {
+                let message = message.ok_or_else(|| eyre!("pending stream closed"))??;
+                match message {
+                    Message::Text(text) => {
+                        let Some(log) = subscription_log(&text) else { continue };
+                        if address.is_some_and(|a| log.address != a) {
+                            continue;
+                        }
+                        let key = (log.block_number.to::<u64>(), log.log_idx.to::<u64>());
+                        if log.removed {
+                            overlay.remove(&key);
+                        } else {
+                            overlay.insert(key, log);
+                        }
+                    }
+                    Message::Ping(payload) => {
+                        socket.send(Message::Pong(payload)).await.wrap_err("pong")?;
+                        continue;
+                    }
+                    Message::Close(_) => return Err(eyre!("server closed pending stream")),
+                    _ => continue,
+                }
+                if !seeded || !pending_tailing(state) {
+                    continue;
+                }
+            }
+        }
+        let head = state.head.load(Ordering::Relaxed);
+        let watermark = state.watermark.load(Ordering::Relaxed);
+        overlay.retain(|(block, _), _| *block > watermark);
+        let logs: Vec<jrpc::Log> = overlay.values().cloned().collect();
+        let hash = overlay_hash(watermark, &logs);
+        if last_hash == Some(hash) {
+            continue;
+        }
+        match apply_pending_overlay(pool, handler, chain, head, &logs).await {
+            Ok(()) => last_hash = Some(hash),
+            Err(err) => {
+                tracing::warn!(chain, "pending stream apply: {err}");
+                last_hash = None;
+            }
+        }
     }
 }
 

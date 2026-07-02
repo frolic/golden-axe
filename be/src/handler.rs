@@ -25,4 +25,20 @@ pub trait BlockHandler: Send + Sync {
     ) -> Result<()>;
 
     async fn on_rollback(&self, tx: &Transaction<'_>, chain: u64, from_block: u64) -> Result<()>;
+
+    /// Preconfirmed (flashblocks) overlay tick. Called from the
+    /// eth_subscribe("pendingLogs") stream with the FULL log set for
+    /// `[watermark+1 .. pending]` — sealed-but-uningested blocks plus the
+    /// in-progress pending block — so handlers can recompute soft overlay state
+    /// from scratch each tick (never incrementally). Runs in its own
+    /// transaction, independent of the canonical sync. Default: no-op.
+    async fn on_pending(
+        &self,
+        _tx: &Transaction<'_>,
+        _chain: u64,
+        _pending_block: u64,
+        _logs: &[jrpc::Log],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
