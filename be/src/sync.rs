@@ -66,9 +66,6 @@ pub struct RemoteConfig {
     pub pending_ws_url: Option<Url>,
     /// Optional address filter for the overlay (e.g. one MUD world).
     pub pending_address: Option<FixedBytes<20>>,
-    /// HTTP RPC for the overlay's seed/reconcile fetches (must resolve the
-    /// "pending" tag against preconfirmed state); defaults to `url`.
-    pub pending_url: Option<Url>,
 }
 
 impl fmt::Display for RemoteConfig {
@@ -106,7 +103,6 @@ impl RemoteConfig {
                 // pending overlay is opt-in via code config, not the config table
                 pending_ws_url: None,
                 pending_address: None,
-                pending_url: None,
             })
             .collect_vec())
     }
@@ -191,7 +187,6 @@ pub struct Downloader {
 
     be_pool: Pool,
     jrpc_client: Arc<jrpc::Client>,
-    pending_client: Arc<jrpc::Client>,
     broadcaster: Arc<broadcast::Channel>,
     partition_max_block: Option<u64>,
     handler: Option<Arc<dyn BlockHandler>>,
@@ -205,10 +200,6 @@ impl Downloader {
         broadcaster: Arc<broadcast::Channel>,
     ) -> Downloader {
         let jrpc_client = Arc::new(jrpc::Client::new(config.url.as_ref()));
-        let pending_client = match &config.pending_url {
-            Some(url) => Arc::new(jrpc::Client::new(url.as_ref())),
-            None => jrpc_client.clone(),
-        };
         Downloader {
             chain: config.chain.into(),
             batch_size: config.batch_size,
@@ -219,7 +210,6 @@ impl Downloader {
             pending_address: config.pending_address,
             be_pool,
             jrpc_client,
-            pending_client,
             broadcaster,
             partition_max_block: None,
             handler: None,
@@ -286,7 +276,6 @@ impl Downloader {
         {
             tokio::spawn(pending_ws(
                 ws_url,
-                self.pending_client.clone(),
                 self.be_pool.clone(),
                 handler,
                 self.broadcaster.clone(),
@@ -518,33 +507,80 @@ async fn apply_pending_overlay(
     Ok(())
 }
 
-/// The log payload of an `eth_subscription` notification; None for anything
-/// else on the socket (the subscribe ack, keep-alives).
-fn subscription_log(text: &str) -> Option<jrpc::Log> {
+/// JSON-RPC id for the reconcile `eth_getLogs` requests we multiplex onto the
+/// subscription socket (distinct from the subscribe request's id of 1).
+const PENDING_GETLOGS_ID: u64 = 0xf0;
+
+/// A frame read off the pending socket. The stream carries three kinds:
+/// `eth_subscription` push notifications, our reconcile `eth_getLogs`
+/// responses, and everything else (the subscribe ack, keep-alives).
+enum PendingMessage {
+    /// One preconfirmed log pushed by the `pendingLogs` subscription.
+    Push(jrpc::Log),
+    /// The full `[watermark+1 .. pending]` set from a reconcile response.
+    Reconcile(Vec<jrpc::Log>),
+    /// A reconcile `eth_getLogs` that came back as a JSON-RPC error (e.g. the
+    /// provider rate-limiting); logged, overlay left as-is until the next tick.
+    ReconcileError(String),
+    Other,
+}
+
+/// Classify a text frame by JSON-RPC shape: `method: eth_subscription` is a
+/// push, `id: PENDING_GETLOGS_ID` is a reconcile response (or its error),
+/// anything else is ignored.
+fn parse_pending_message(text: &str) -> PendingMessage {
     #[derive(serde::Deserialize)]
-    struct Notification {
-        params: Params,
+    struct Envelope {
+        #[serde(default)]
+        id: Option<u64>,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        params: Option<serde_json::Value>,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
+        #[serde(default)]
+        error: Option<jrpc::Error>,
     }
-    #[derive(serde::Deserialize)]
-    struct Params {
-        result: jrpc::Log,
+    let Ok(envelope) = serde_json::from_str::<Envelope>(text) else {
+        return PendingMessage::Other;
+    };
+    if envelope.method.as_deref() == Some("eth_subscription") {
+        return match envelope
+            .params
+            .and_then(|params| params.get("result").cloned())
+            .and_then(|result| serde_json::from_value::<jrpc::Log>(result).ok())
+        {
+            Some(log) => PendingMessage::Push(log),
+            None => PendingMessage::Other,
+        };
     }
-    serde_json::from_str::<Notification>(text)
-        .ok()
-        .map(|notification| notification.params.result)
+    if envelope.id == Some(PENDING_GETLOGS_ID) {
+        if let Some(error) = envelope.error {
+            return PendingMessage::ReconcileError(error.to_string());
+        }
+        return match envelope
+            .result
+            .and_then(|result| serde_json::from_value::<Vec<jrpc::Log>>(result).ok())
+        {
+            Some(logs) => PendingMessage::Reconcile(logs),
+            None => PendingMessage::Other,
+        };
+    }
+    PendingMessage::Other
 }
 
 /// Flashblocks preconfirmation stream: `eth_subscribe("pendingLogs")` pushes
 /// logs at flashblock cadence (~200ms). The subscription has no replay, so
-/// each (re)connect seeds the overlay with one pending getLogs fetch, and the
-/// same fetch re-runs at PENDING_RECONCILE_MS as a reconcile pass to heal
-/// drift (dropped flashblocks, missed messages). The handler always receives
-/// the full `[watermark+1 .. pending]` set, hash-gated, in its own
+/// each (re)connect seeds the overlay with one pending `eth_getLogs` request
+/// — carried over the same socket — and that request re-runs at
+/// PENDING_RECONCILE_MS as a reconcile pass to heal drift (dropped
+/// flashblocks, missed messages). One transport, no HTTP. The handler always
+/// receives the full `[watermark+1 .. pending]` set, hash-gated, in its own
 /// transaction. Soft path: errors log, back off, reconnect.
 #[allow(clippy::too_many_arguments)]
 async fn pending_ws(
     ws_url: Url,
-    client: Arc<jrpc::Client>,
     pool: Pool,
     handler: Arc<dyn BlockHandler>,
     broadcaster: Arc<broadcast::Channel>,
@@ -554,17 +590,8 @@ async fn pending_ws(
 ) {
     tracing::info!(chain, ?address, "pending (flashblocks) stream started");
     loop {
-        if let Err(err) = pending_ws_session(
-            &ws_url,
-            &client,
-            &pool,
-            &handler,
-            &broadcaster,
-            &state,
-            chain,
-            address,
-        )
-        .await
+        if let Err(err) =
+            pending_ws_session(&ws_url, &pool, &handler, &broadcaster, &state, chain, address).await
         {
             tracing::warn!(chain, "pending stream: {err}");
         }
@@ -577,7 +604,6 @@ async fn pending_ws(
 #[allow(clippy::too_many_arguments)]
 async fn pending_ws_session(
     ws_url: &Url,
-    client: &Arc<jrpc::Client>,
     pool: &Pool,
     handler: &Arc<dyn BlockHandler>,
     broadcaster: &Arc<broadcast::Channel>,
@@ -621,40 +647,62 @@ async fn pending_ws_session(
     loop {
         tokio::select! {
             _ = reconcile.tick() => {
+                // Send a full-set getLogs over the socket; its response comes
+                // back on the same stream (id PENDING_GETLOGS_ID) and replaces
+                // the overlay. Nothing to apply until then.
                 if !pending_tailing(state) {
                     continue;
                 }
                 let watermark = state.watermark.load(Ordering::Relaxed);
-                match client.pending_logs(watermark + 1, address).await {
-                    Ok(logs) => {
-                        overlay = logs
-                            .into_iter()
-                            .filter(|l| !l.removed)
-                            .map(|l| ((l.block_number.to::<u64>(), l.log_idx.to::<u64>()), l))
-                            .collect();
-                        seeded = true;
-                    }
-                    Err(err) => {
-                        tracing::warn!(chain, "pending stream reconcile: {err}");
-                        continue;
-                    }
+                let mut filter = serde_json::json!({
+                    "fromBlock": format!("0x{:x}", watermark + 1),
+                    "toBlock":   "pending",
+                });
+                if let Some(address) = address {
+                    filter["address"] = serde_json::json!(format!("{address}"));
                 }
+                let request = serde_json::json!({
+                    "id": PENDING_GETLOGS_ID,
+                    "jsonrpc": "2.0",
+                    "method": "eth_getLogs",
+                    "params": [filter],
+                });
+                socket
+                    .send(Message::Text(request.to_string()))
+                    .await
+                    .wrap_err("pending getLogs request")?;
+                continue;
             }
             message = socket.next() => {
                 let message = message.ok_or_else(|| eyre!("pending stream closed"))??;
                 match message {
-                    Message::Text(text) => {
-                        let Some(log) = subscription_log(&text) else { continue };
-                        if address.is_some_and(|a| log.address != a) {
+                    Message::Text(text) => match parse_pending_message(&text) {
+                        PendingMessage::Push(log) => {
+                            if address.is_some_and(|a| log.address != a) {
+                                continue;
+                            }
+                            let key = (log.block_number.to::<u64>(), log.log_idx.to::<u64>());
+                            if log.removed {
+                                overlay.remove(&key);
+                            } else {
+                                overlay.insert(key, log);
+                            }
+                        }
+                        PendingMessage::Reconcile(logs) => {
+                            overlay = logs
+                                .into_iter()
+                                .filter(|l| !l.removed)
+                                .filter(|l| address.is_none_or(|a| l.address == a))
+                                .map(|l| ((l.block_number.to::<u64>(), l.log_idx.to::<u64>()), l))
+                                .collect();
+                            seeded = true;
+                        }
+                        PendingMessage::ReconcileError(err) => {
+                            tracing::warn!(chain, "pending stream reconcile: {err}");
                             continue;
                         }
-                        let key = (log.block_number.to::<u64>(), log.log_idx.to::<u64>());
-                        if log.removed {
-                            overlay.remove(&key);
-                        } else {
-                            overlay.insert(key, log);
-                        }
-                    }
+                        PendingMessage::Other => continue,
+                    },
                     Message::Ping(payload) => {
                         socket.send(Message::Pong(payload)).await.wrap_err("pong")?;
                         continue;

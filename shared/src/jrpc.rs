@@ -274,51 +274,6 @@ impl Client {
             RpcEither::Err { error, .. } => Err(error),
         }
     }
-
-    /// Logs from `from` through the PRECONFIRMED pending block (flashblocks):
-    /// numeric fromBlock, toBlock "pending", optional address filter. Only
-    /// works against flashblocks-aware RPCs; plain nodes resolve "pending" to
-    /// latest, which degrades to a sealed-only overlay (harmless).
-    #[tracing::instrument(level="debug" skip_all, fields(from))]
-    pub async fn pending_logs(
-        &self,
-        from: u64,
-        address: Option<FixedBytes<20>>,
-    ) -> Result<Vec<Log>, Error> {
-        let mut filter = serde_json::json!({
-            "fromBlock": format!("0x{:x}", from),
-            "toBlock":   "pending",
-        });
-        if let Some(address) = address {
-            // FixedBytes Display renders 0x-prefixed hex
-            filter["address"] = serde_json::json!(format!("{address}"));
-        }
-        let request = serde_json::json!({
-            "id": "1",
-            "jsonrpc": "2.0",
-            "method": "eth_getLogs",
-            "params": [filter],
-        });
-        match self
-            .http_client
-            .post(&self.url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| Error {
-                code: -1,
-                message: e.to_string(),
-            })?
-            .json::<RpcEither<Vec<Log>>>()
-            .await
-            .map_err(|e| Error {
-                code: -1,
-                message: format!("decoding pending logs: {e:?}"),
-            })? {
-            RpcEither::Ok { result, .. } => Ok(result),
-            RpcEither::Err { error, .. } => Err(error),
-        }
-    }
 }
 
 #[cfg(test)]
