@@ -279,8 +279,9 @@ impl Downloader {
             tracing::error!("init {:?}", e);
             return;
         }
-        // Flashblocks preconfirmation overlay: a sibling poll that feeds the
-        // handler's on_pending. Soft path — errors are logged, never fatal.
+        // Flashblocks preconfirmation overlay: a sibling stream that feeds
+        // the handler's on_pending. Soft path — errors are logged, never
+        // fatal.
         if let (Some(ws_url), Some(handler)) = (self.pending_ws_url.clone(), self.handler.clone())
         {
             tokio::spawn(pending_ws(
@@ -288,6 +289,7 @@ impl Downloader {
                 self.pending_client.clone(),
                 self.be_pool.clone(),
                 handler,
+                self.broadcaster.clone(),
                 self.sync_state.clone(),
                 self.chain.0,
                 self.pending_address,
@@ -471,13 +473,15 @@ fn overlay_hash(watermark: u64, logs: &[jrpc::Log]) -> u64 {
 }
 
 /// Commit one overlay input set to the handler's `on_pending` in its own
-/// transaction. Re-reads the true watermark INSIDE the transaction and drops
-/// logs canonical already owns: between the fetch and here the sealed loop
-/// may have committed more blocks, and re-applying their logs on a base that
-/// already includes them would double-apply splices.
+/// transaction, then notify live-query subscribers. Re-reads the true
+/// watermark INSIDE the transaction and drops logs canonical already owns:
+/// between the fetch and here the sealed loop may have committed more blocks,
+/// and re-applying their logs on a base that already includes them would
+/// double-apply splices.
 async fn apply_pending_overlay(
     pool: &Pool,
     handler: &Arc<dyn BlockHandler>,
+    broadcaster: &Arc<broadcast::Channel>,
     chain: u64,
     head: u64,
     logs: &[jrpc::Log],
@@ -502,7 +506,16 @@ async fn apply_pending_overlay(
         .max()
         .unwrap_or(head + 1);
     handler.on_pending(&pgtx, chain, pending_block, &fresh).await?;
-    pgtx.commit().await.wrap_err("committing pending overlay")
+    pgtx.commit().await.wrap_err("committing pending overlay")?;
+    // Wake the live queries NOW — without this, pending freshness would ride
+    // the sealed loop's ~2s notification heartbeat and the push stream's
+    // latency win would evaporate at the API boundary.
+    let _ = broadcaster.json_updates.send(serde_json::json!({
+        "new_block": "pending",
+        "chain": chain,
+        "num": pending_block,
+    }));
+    Ok(())
 }
 
 /// The log payload of an `eth_subscription` notification; None for anything
@@ -528,19 +541,30 @@ fn subscription_log(text: &str) -> Option<jrpc::Log> {
 /// drift (dropped flashblocks, missed messages). The handler always receives
 /// the full `[watermark+1 .. pending]` set, hash-gated, in its own
 /// transaction. Soft path: errors log, back off, reconnect.
+#[allow(clippy::too_many_arguments)]
 async fn pending_ws(
     ws_url: Url,
     client: Arc<jrpc::Client>,
     pool: Pool,
     handler: Arc<dyn BlockHandler>,
+    broadcaster: Arc<broadcast::Channel>,
     state: Arc<SyncState>,
     chain: u64,
     address: Option<FixedBytes<20>>,
 ) {
     tracing::info!(chain, ?address, "pending (flashblocks) stream started");
     loop {
-        if let Err(err) =
-            pending_ws_session(&ws_url, &client, &pool, &handler, &state, chain, address).await
+        if let Err(err) = pending_ws_session(
+            &ws_url,
+            &client,
+            &pool,
+            &handler,
+            &broadcaster,
+            &state,
+            chain,
+            address,
+        )
+        .await
         {
             tracing::warn!(chain, "pending stream: {err}");
         }
@@ -550,11 +574,13 @@ async fn pending_ws(
 
 /// One connect-subscribe-consume session; returns Err when the socket needs
 /// reestablishing.
+#[allow(clippy::too_many_arguments)]
 async fn pending_ws_session(
     ws_url: &Url,
     client: &Arc<jrpc::Client>,
     pool: &Pool,
     handler: &Arc<dyn BlockHandler>,
+    broadcaster: &Arc<broadcast::Channel>,
     state: &Arc<SyncState>,
     chain: u64,
     address: Option<FixedBytes<20>>,
@@ -649,7 +675,7 @@ async fn pending_ws_session(
         if last_hash == Some(hash) {
             continue;
         }
-        match apply_pending_overlay(pool, handler, chain, head, &logs).await {
+        match apply_pending_overlay(pool, handler, broadcaster, chain, head, &logs).await {
             Ok(()) => last_hash = Some(hash),
             Err(err) => {
                 tracing::warn!(chain, "pending stream apply: {err}");
