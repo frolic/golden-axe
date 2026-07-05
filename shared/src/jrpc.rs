@@ -25,7 +25,7 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct Log {
     #[serde(rename = "blockNumber")]
     pub block_number: U64,
@@ -41,6 +41,9 @@ pub struct Log {
     pub address: FixedBytes<20>,
     pub topics: Vec<FixedBytes<32>>,
     pub data: Bytes,
+    /// Set by some providers on logs revoked by a (flashblock) reorg.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -266,6 +269,51 @@ impl Client {
             .map_err(|e| Error {
                 code: -1,
                 message: format!("decoding logs: {e:?}"),
+            })? {
+            RpcEither::Ok { result, .. } => Ok(result),
+            RpcEither::Err { error, .. } => Err(error),
+        }
+    }
+
+    /// `eth_getLogs` over `[from .. pending]`, optionally address-filtered — the
+    /// atomic snapshot source for the flashblocks preconfirmation overlay. The
+    /// "pending" upper bound returns each in-flight tx's logs as one whole unit,
+    /// unlike the `pendingLogs` push stream which splits a tx's logs across
+    /// bursts. Address-filtered so the response tracks one world's activity.
+    #[tracing::instrument(level="info" skip_all, fields(from))]
+    pub async fn logs_pending(
+        &self,
+        from: u64,
+        address: Option<FixedBytes<20>>,
+    ) -> Result<Vec<Log>, Error> {
+        let mut filter = serde_json::json!({
+            "fromBlock": format!("0x{:x}", from),
+            "toBlock":   "pending",
+        });
+        if let Some(address) = address {
+            filter["address"] = serde_json::json!(format!("{address}"));
+        }
+        let request = serde_json::json!({
+            "id": "1",
+            "jsonrpc": "2.0",
+            "method": "eth_getLogs",
+            "params": [filter],
+        });
+        match self
+            .http_client
+            .post(&self.url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| Error {
+                code: -1,
+                message: e.to_string(),
+            })?
+            .json::<RpcEither<Vec<Log>>>()
+            .await
+            .map_err(|e| Error {
+                code: -1,
+                message: format!("decoding pending logs: {e:?}"),
             })? {
             RpcEither::Ok { result, .. } => Ok(result),
             RpcEither::Err { error, .. } => Err(error),

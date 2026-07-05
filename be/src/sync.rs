@@ -2,7 +2,12 @@ use deadpool_postgres::Pool;
 use handlebars::{self, Handlebars};
 use itertools::Itertools;
 use shared::jrpc;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
+};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use url::Url;
@@ -149,6 +154,17 @@ pub async fn run(config: api::Config) {
     }
 }
 
+/// Synced/head shared between the sealed sync loop (writer) and a sibling
+/// pending overlay (reader, via `Downloader::sync_state`): the overlay runs only
+/// when canonical is tailing (near the sealed head), and anchors its getLogs
+/// range at the synced.
+pub struct SyncState {
+    /// Last block committed to canonical tables (0 = not yet synced).
+    pub synced: AtomicU64,
+    /// Latest sealed block seen on the chain (0 = unknown).
+    pub head: AtomicU64,
+}
+
 pub struct Downloader {
     pub chain: api::Chain,
     pub batch_size: u16,
@@ -161,6 +177,7 @@ pub struct Downloader {
     broadcaster: Arc<broadcast::Channel>,
     partition_max_block: Option<u64>,
     handler: Option<Arc<dyn BlockHandler>>,
+    sync_state: Arc<SyncState>,
 }
 
 impl Downloader {
@@ -181,6 +198,10 @@ impl Downloader {
             broadcaster,
             partition_max_block: None,
             handler: None,
+            sync_state: Arc::new(SyncState {
+                synced: AtomicU64::new(0),
+                head: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -189,6 +210,13 @@ impl Downloader {
     pub fn with_handler(mut self, handler: Arc<dyn BlockHandler>) -> Downloader {
         self.handler = Some(handler);
         self
+    }
+
+    /// A read-only handle to the sealed cursor (synced + head) for a sibling
+    /// task such as muddy's flashblocks overlay. Grab it before `run()` consumes
+    /// self.
+    pub fn sync_state(&self) -> Arc<SyncState> {
+        self.sync_state.clone()
     }
 
     async fn init_blocks(&mut self) -> Result<(), Error> {
@@ -312,6 +340,11 @@ impl Downloader {
             "num": latest.number.to::<u64>(),
         }));
         let (local_num, local_hash) = self.local_latest().await?;
+        // keep the pending overlay's synced/head guard current
+        self.sync_state
+            .head
+            .store(latest.number.to(), Ordering::Relaxed);
+        self.sync_state.synced.store(local_num, Ordering::Relaxed);
         if local_num >= latest.number.to() {
             return Err(Error::Wait);
         }

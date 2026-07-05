@@ -276,6 +276,7 @@ mod tests {
                 tx_hash: B256::with_last_byte(0xab),
                 tx_idx: U64::from(0),
                 log_idx: U64::from(1),
+                removed: false,
             };
             let mut pg = $pool
                 .get()
