@@ -3,7 +3,7 @@ use handlebars::{self, Handlebars};
 use itertools::Itertools;
 use shared::jrpc;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use url::Url;
 
-use alloy::primitives::{BlockHash, FixedBytes, U16, U256, U64};
+use alloy::primitives::{Address, BlockHash, FixedBytes, U16, U256, U64};
 use eyre::{eyre, Context, Result};
 use futures::pin_mut;
 use tokio_postgres::{binary_copy::BinaryCopyInWriter, Transaction};
@@ -57,6 +57,12 @@ pub struct RemoteConfig {
     pub batch_size: u16,
     pub concurrency: u16,
     pub poll_interval_ms: u32,
+    /// When non-empty, only logs emitted by these addresses are fetched
+    /// and stored (the eth_getLogs address filter takes a list), and txs
+    /// are kept only when they emitted a kept log. Blocks are always
+    /// stored in full (sync cursor + reorg continuity). Empty = ingest
+    /// the whole chain, the historical default.
+    pub addresses: Vec<Address>,
 }
 
 impl fmt::Display for RemoteConfig {
@@ -81,6 +87,9 @@ impl RemoteConfig {
             .await?
             .iter()
             .map(|row| RemoteConfig {
+                // the config table predates the address filter; env-built
+                // configs (e.g. muddy) opt in explicitly
+                addresses: vec![],
                 enabled: row.get("enabled"),
                 chain: row.get::<&str, U64>("chain").to(),
                 url: row
@@ -167,6 +176,7 @@ pub struct SyncState {
 
 pub struct Downloader {
     pub chain: api::Chain,
+    pub addresses: Vec<Address>,
     pub batch_size: u16,
     pub concurrency: u16,
     pub start_block: Option<i64>,
@@ -189,6 +199,7 @@ impl Downloader {
         let jrpc_client = Arc::new(jrpc::Client::new(config.url.as_ref()));
         Downloader {
             chain: config.chain.into(),
+            addresses: config.addresses,
             batch_size: config.batch_size,
             concurrency: config.concurrency,
             start_block: config.start_block,
@@ -363,12 +374,12 @@ impl Downloader {
             .record("to", to);
         let (blocks_res, logs_res) = tokio::join!(
             self.jrpc_client.blocks(from, to),
-            self.jrpc_client.logs(from, to),
+            self.jrpc_client.logs(from, to, &self.addresses),
         );
         let (mut blocks, mut logs) = (blocks_res?, logs_res?);
         add_timestamp(&mut blocks, &mut logs);
         validate_blocks(from, to, &blocks)?;
-        validate_logs(&blocks, &logs)?;
+        validate_logs(&blocks, &logs, !self.addresses.is_empty())?;
         let (first_block, last_block) = (blocks.first().unwrap(), blocks.last().unwrap());
 
         if first_block.parent_hash != local_hash {
@@ -384,8 +395,12 @@ impl Downloader {
                 .on_block(&pgtx, self.chain.0, &blocks, &logs)
                 .await?;
         }
+        // With an address filter, only keep txs that emitted a kept log —
+        // the raw tables mirror the filter instead of the whole chain.
+        let kept_txs: Option<HashSet<FixedBytes<32>>> = (!self.addresses.is_empty())
+            .then(|| logs.iter().map(|log| log.tx_hash).collect());
         let num_logs = copy_logs(&pgtx, self.chain, logs).await?;
-        let num_txs = copy_txs(&pgtx, self.chain, &blocks).await?;
+        let num_txs = copy_txs(&pgtx, self.chain, &blocks, kept_txs.as_ref()).await?;
         let num_blocks = copy_blocks(&pgtx, self.chain, &blocks).await?;
         pgtx.commit().await.wrap_err("unable to commit tx")?;
         tracing::Span::current()
@@ -416,7 +431,7 @@ pub async fn sync_one(
     n: u64,
 ) -> Result<u64, Error> {
     let mut blocks = client.blocks(n, n).await?;
-    let mut logs = client.logs(n, n).await?;
+    let mut logs = client.logs(n, n, &[]).await?;
     add_timestamp(&mut blocks, &mut logs);
     validate_blocks(n, n, &blocks)?;
 
@@ -426,7 +441,17 @@ pub async fn sync_one(
     Ok(num_logs)
 }
 
-fn validate_logs(blocks: &[jrpc::Block], logs: &[jrpc::Log]) -> Result<(), Error> {
+fn validate_logs(
+    blocks: &[jrpc::Block],
+    logs: &[jrpc::Log],
+    filtered: bool,
+) -> Result<(), Error> {
+    // An address-filtered fetch legitimately returns no logs for blocks
+    // whose bloom is set by OTHER contracts — the check only holds for
+    // whole-chain ingestion.
+    if filtered {
+        return Ok(());
+    }
     let mut logs_by_block: HashMap<U64, Vec<&jrpc::Log>> = HashMap::new();
     for log in logs {
         logs_by_block.entry(log.block_number).or_default().push(log);
@@ -598,6 +623,7 @@ pub async fn copy_txs(
     pgtx: &Transaction<'_>,
     chain: api::Chain,
     blocks: &[jrpc::Block],
+    keep: Option<&HashSet<FixedBytes<32>>>,
 ) -> Result<u64> {
     const Q: &str = r#"
         copy txs (
@@ -643,6 +669,11 @@ pub async fn copy_txs(
     pin_mut!(writer);
     for block in blocks {
         for tx in &block.transactions {
+            if let Some(keep) = keep {
+                if !keep.contains(&tx.hash) {
+                    continue;
+                }
+            }
             writer
                 .as_mut()
                 .write(&[

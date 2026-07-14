@@ -244,15 +244,24 @@ impl Client {
     }
 
     #[tracing::instrument(level="info" skip_all, fields(from, to))]
-    pub async fn logs(&self, from: u64, to: u64) -> Result<Vec<Log>, Error> {
+    pub async fn logs(
+        &self,
+        from: u64,
+        to: u64,
+        addresses: &[Address],
+    ) -> Result<Vec<Log>, Error> {
+        let mut filter = serde_json::json!({
+            "fromBlock": format!("0x{:x}", from),
+            "toBlock":   format!("0x{:x}", to),
+        });
+        if !addresses.is_empty() {
+            filter["address"] = serde_json::json!(addresses);
+        }
         let request = serde_json::json!({
             "id": "1",
             "jsonrpc": "2.0",
             "method": "eth_getLogs",
-            "params": [{
-                "fromBlock": format!("0x{:x}", from),
-                "toBlock":   format!("0x{:x}", to),
-            }],
+            "params": [filter],
         });
         match self
             .http_client
@@ -342,7 +351,7 @@ mod tests {
             b256!("23e3362a76c8b9370dc65bac8eb1cda1d408ac238a466cfe690248025254bf52")
         );
 
-        let logs = client.logs(n, n).await.unwrap();
+        let logs = client.logs(n, n, &[]).await.unwrap();
         let l = logs.first().expect("missing logs");
         assert_eq!(l.block_number, U64::from(n));
         assert_eq!(
